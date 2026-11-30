@@ -76,20 +76,52 @@ FORBIDDEN_LEAN = [
 ]
 
 ALLOWED_COMMANDS_DESC = (
-    "`lake build [Target]`, `lake env lean File.lean`, `lean --version`, `cd`, "
-    "`ls`, `cat`, `head`, `tail`, `wc`, `grep`, `pwd`, `git status/diff/log/show` "
-    "(optionally joined with `&&` or `|`, and `2>&1`; no redirection into files)"
+    "`lake build [Target]`, `lake env lean File.lean`, and read-only commands such as "
+    "`ls`, `cat`, `head`, `tail`, `grep`, `find` (without `-exec`/`-delete`), `tree`, `sed -n`, "
+    "`wc`, `echo`, `which`, `git status/diff/log/show/ls-files` "
+    "(joined with `&&`, `||`, `;` or `|`; output may go to `2>&1` or `/dev/null` but not into files; "
+    "no `$(...)` or backticks)"
 )
+
+# Commands that only read (with any arguments).
+READ_ONLY_COMMANDS = {
+    "ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "pwd", "tree",
+    "echo", "printf", "true", "false", "which", "type", "file", "stat", "du", "df",
+    "sort", "uniq", "cut", "tr", "nl", "diff", "cmp", "comm", "basename", "dirname",
+    "realpath", "readlink", "whoami", "date", "column", "fold", "rev", "md5sum", "sha256sum",
+}
+FIND_FORBIDDEN = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0",
+                  "-fprintf", "-fls"}
+GIT_READ_ONLY = {"status", "diff", "log", "show", "ls-files", "grep", "blame", "rev-parse",
+                 "shortlog", "describe"}
+XARGS_ARG_OPTIONS = {"-I", "-n", "-L", "-d", "-P", "-s", "-E", "-a"}
+
+LOG_PATH = None  # set in main(): <workspace>/.lake/cline-guard.log
+LOG_INFO = {}
 
 
 class Blocked(Exception):
     pass
 
 
+def log(entry):
+    """Append one line per decision to .lake/cline-guard.log (for the instructor's debugging)."""
+    if not LOG_PATH:
+        return
+    try:
+        import time
+        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+        with open(LOG_PATH, "a") as f:
+            f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), **entry})[:2000] + "\n")
+    except OSError:
+        pass
+
+
 def respond(cancel, message=""):
     out = {"cancel": cancel}
     if cancel:
         out["errorMessage"] = "[Course guard-rail] " + message
+    log({**LOG_INFO, "verdict": "BLOCK" if cancel else "allow", **({"reason": message} if cancel else {})})
     print(json.dumps(out))
     sys.exit(0)
 
@@ -277,9 +309,25 @@ def command_strings(tool, params):
 def segment_ok(seg):
     if not seg:
         return False
-    cmd, args = seg[0], seg[1:]
+    cmd, args = os.path.basename(seg[0]), seg[1:]
+    if any(a.startswith("--output") or a.startswith("--pre") for a in args):
+        return False
+    if cmd in ("sort", "tree") and any(re.match(r"-[A-Za-z]*o", a) for a in args):
+        return False  # `sort -o FILE` / `tree -o FILE` write files
+    if cmd == "uniq" and len([a for a in args if not a.startswith("-")]) > 1:
+        return False  # `uniq IN OUT` writes OUT
+    if cmd in READ_ONLY_COMMANDS:
+        return True
     if cmd == "cd":
         return len(args) <= 1
+    if cmd == "find":
+        return not any(a in FIND_FORBIDDEN for a in args)
+    if cmd == "sed":
+        # only printing a line range, e.g. `sed -n 1,40p File.lean` or `sed -n '10,20p'`
+        return (len(args) >= 2 and args[0] == "-n"
+                and re.fullmatch(r"[0-9]+(,[0-9]+)?p", args[1]) is not None)
+    if cmd == "git":
+        return bool(args) and args[0] in GIT_READ_ONLY
     if cmd == "lake":
         if args[:1] == ["build"]:
             return all(re.fullmatch(r"[A-Za-z0-9_.]+", a) for a in args[1:])
@@ -288,17 +336,28 @@ def segment_ok(seg):
         return args in (["--version"], ["--help"])
     if cmd == "lean":
         return args == ["--version"]
-    if cmd in ("ls", "cat", "head", "tail", "wc", "grep", "pwd"):
-        return True
-    if cmd == "git":
-        return args[:1] in (["status"], ["diff"], ["log"], ["show"])
+    if cmd == "elan":
+        return args[:1] in (["show"], ["--version"])
+    if cmd == "timeout":  # timeout [opts] DURATION COMMAND...
+        rest = [a for a in args if not a.startswith("-")]
+        return len(rest) >= 2 and segment_ok(rest[1:])
+    if cmd == "xargs":  # xargs [opts] COMMAND...: allowed iff COMMAND is
+        i = 0
+        while i < len(args) and args[i].startswith("-"):
+            i += 2 if args[i] in XARGS_ARG_OPTIONS else 1
+        return i < len(args) and segment_ok(args[i:])
     return False
 
 
 def check_command(cmd):
-    s = cmd.replace("2>&1", " ")
-    if any(c in s for c in "$`<>\n\r"):
-        raise Blocked(f"command not allowed: `{cmd}`. Allowed commands: {ALLOWED_COMMANDS_DESC}.")
+    not_allowed = (
+        f"command not allowed: `{cmd}`. Allowed: {ALLOWED_COMMANDS_DESC}. "
+        "Use the file-editing tool (not the shell) to change files."
+    )
+    # harmless redirections: 2>&1, 2>/dev/null, >/dev/null, &>/dev/null
+    s = re.sub(r"(?:[0-9]?|&)>>?\s*/dev/null|[0-9]?>&[0-9]", " ", cmd)
+    if any(c in s for c in "`<>\n\r") or "$(" in s:
+        raise Blocked(not_allowed)
     try:
         lex = shlex.shlex(s, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
@@ -309,22 +368,23 @@ def check_command(cmd):
     for tok in tokens + ["&&"]:
         if tok in ("&&", "||", ";", "|"):
             if not segment_ok(seg):
-                raise Blocked(
-                    f"command not allowed: `{cmd}`. Allowed commands: {ALLOWED_COMMANDS_DESC}. "
-                    "Use the file-editing tool (not the shell) to change files."
-                )
+                raise Blocked(not_allowed)
             seg = []
         elif re.fullmatch(r"[();<>|&]+", tok):
-            raise Blocked(f"command not allowed: `{cmd}`. Allowed commands: {ALLOWED_COMMANDS_DESC}.")
+            raise Blocked(not_allowed)
         else:
             seg.append(tok)
 
 
 def main():
+    global LOG_PATH
     data = json.loads(sys.stdin.read() or "{}")
     pre = data.get("preToolUse") or {}
     tool = pre.get("toolName") or ""
     params = pre.get("parameters") or {}
+    LOG_PATH = os.path.join(workspace_root(data), ".lake", "cline-guard.log")
+    LOG_INFO.update({"task": data.get("taskId", ""), "tool": tool,
+                     "params": {k: str(v)[:300] for k, v in params.items()}})
 
     if tool in READ_ONLY_TOOLS:
         respond(False)
