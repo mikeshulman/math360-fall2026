@@ -26,7 +26,7 @@ def ContinuousOn (f : R → R) (D : R → Prop) : Prop :=
 def ImageOn (f : R → R) (D : R → Prop) : R → Prop :=
   fun y => ∃ x : R, D x ∧ f x = y
 
--- Definitions used only if you uncomment the sequential prerequisites below:
+-- Sequence definitions used by the optional prerequisite `bolzano_weierstrass` below:
 def Tendsto (a : Nat → R) (L : R) : Prop :=
   ∀ ε : R, 0 < ε → ∃ N : Nat, ∀ n : Nat, N ≤ n → |a n - L| < ε
 

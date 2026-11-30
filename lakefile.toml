@@ -1,5 +1,5 @@
 name = "real-analysis"
-defaultTargets = ["Axioms", "Assignment"]
+defaultTargets = ["Axioms", "Archimedean", "MonotoneConvergence", "BolzanoWeierstrass", "AbsoluteMaximum", "IntermediateValue"]
 
 [[lean_lib]]
 name = "Axioms"

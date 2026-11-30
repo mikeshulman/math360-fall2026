@@ -36,6 +36,15 @@ attribute [instance] instOfScientific
 axiom instLawfulOfScientific : Lean.Grind.LawfulOfScientific R
 attribute [instance] instLawfulOfScientific
 
+/-- Casts `(n : R)` from `Nat` and `(k : R)` from `Int`. (The `Lean.Grind` classes carry
+    these as fields but do not register them as global instances.) -/
+noncomputable instance instNatCast : NatCast R := Lean.Grind.Semiring.natCast
+noncomputable instance instIntCast : IntCast R := Lean.Grind.Ring.intCast
+
+/-- Classical decidability of `≤` and `<`, so `if x ≤ y then ... else ...` works on `R`. -/
+noncomputable instance instDecidableLE : DecidableLE R := fun _ _ => Classical.propDecidable _
+noncomputable instance instDecidableLT : DecidableLT R := fun _ _ => Classical.propDecidable _
+
 noncomputable instance instInhabited : Inhabited R := ⟨0⟩
 
 /-! ## 2. Named Ordered-Field Lemmas for Explicit Student Proofs -/
@@ -210,11 +219,9 @@ theorem natCast_pos {n : Nat} (hn : 0 < n) : (0 : R) < (n : R) := by
 
 /-! ## 4. `min`, `max`, and Absolute Value `|x|` -/
 
-open Classical in
 noncomputable instance instMin : Min R where
   min a b := if a ≤ b then a else b
 
-open Classical in
 noncomputable instance instMax : Max R where
   max a b := if a ≤ b then b else a
 
@@ -238,14 +245,27 @@ theorem max_le_iff {a b c : R} : max a b ≤ c ↔ a ≤ c ∧ b ≤ c := by
 theorem min_pos {a b : R} (ha : 0 < a) (hb : 0 < b) : 0 < min a b :=
   lt_min_iff.mpr ⟨ha, hb⟩
 
-open Classical in
 /-- Absolute value on `R`. -/
 noncomputable def abs (x : R) : R :=
   if 0 ≤ x then x else -x
 
-/-- Notation `|x|` for `abs x`. Put spaces between nested bars (`| |x| - |y| |`)
-    so Lean does not lex `||` as boolean OR. -/
-scoped notation:max "|" x "|" => abs x
+/-- Notation `|x|` for `abs x`. There must be NO space just inside the bars: write `|x - y|`,
+    not `| x - y |`. (This keeps `|` free for pattern-matching alternatives such as
+    `| 0 => ...`.) For nested absolute values, add parentheses: `|(|x| - |y|)|`. -/
+scoped syntax:max atomic("|" noWs) term noWs "|" : term
+
+macro_rules
+  | `(|$x|) => `(abs $x)
+
+/-- Display `abs x` as `|x|` in goals and error messages. -/
+@[app_unexpander abs]
+def abs.unexpander : Lean.PrettyPrinter.Unexpander
+  | `($_ $x) =>
+    match x with
+    | `(|$_|) | `(-$_) | `(|$_| + $_) | `(|$_| - $_) | `(|$_| * $_) | `(|$_| / $_) =>
+      `(|($x)|)
+    | _ => `(|$x|)
+  | _ => throw ()
 
 theorem abs_of_nonneg {x : R} (h : 0 ≤ x) : |x| = x := by unfold abs; split <;> grind only
 theorem abs_of_neg {x : R} (h : x < 0) : |x| = -x := by unfold abs; split <;> grind only
