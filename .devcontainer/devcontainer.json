@@ -1,0 +1,32 @@
+{
+  "name": "Real Analysis — Core Lean 4 + Cline",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "remoteUser": "vscode",
+  "remoteEnv": {
+    "PATH": "/home/vscode/.elan/bin:${containerEnv:PATH}"
+  },
+  "postCreateCommand": "lake build",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "leanprover.lean4",
+        "saoudrizwan.claude-dev"
+      ],
+      "settings": {
+        "chat.disableAIFeatures": true,
+        "files.autoSave": "afterDelay",
+        "files.autoSaveDelay": 1000,
+        "git.autofetch": false
+      }
+    },
+    "codespaces": {
+      "openFiles": [
+        "Assignment.lean"
+      ]
+    }
+  }
+}
+

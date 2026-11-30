@@ -1,0 +1,20 @@
+name = "real-analysis"
+defaultTargets = ["Axioms", "Assignment"]
+
+[[lean_lib]]
+name = "Axioms"
+
+[[lean_lib]]
+name = "Archimedean"
+
+[[lean_lib]]
+name = "MonotoneConvergence"
+
+[[lean_lib]]
+name = "BolzanoWeierstrass"
+
+[[lean_lib]]
+name = "AbsoluteMaximum"
+
+[[lean_lib]]
+name = "IntermediateValue"
