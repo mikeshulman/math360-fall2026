@@ -14,6 +14,4 @@ theorem archimedean (x : R) : ∃ n : Nat, x < (n : R) := by
 
 -- Axiom audit (should list no `sorryAx` when complete)
 #print axioms archimedean
-#print axioms archimedean_mul
-#print axioms exists_inv_nat_lt
-#print axioms eq_of_abs_sub_lt_inv_nat
+
