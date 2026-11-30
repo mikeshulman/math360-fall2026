@@ -1,5 +1,11 @@
 FROM mcr.microsoft.com/devcontainers/base:ubuntu-24.04
 
+# python3 runs the Cline guard-rail hooks in .clinerules/hooks/
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/*
+
 USER vscode
 WORKDIR /home/vscode
 

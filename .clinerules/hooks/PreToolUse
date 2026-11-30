@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Cline PreToolUse hook: mechanical guard-rails for the junior formalization assistant.
+
+Cline runs this before every tool call, passing JSON on stdin, and reads
+{"cancel": bool, "errorMessage": str} from stdout.  Cancelling stops the agent's
+run and shows the message.  The hook enforces, independently of whether the model
+follows .clinerules/junior-collaborator.md:
+
+  * a budget of MAX_NEW_LINES_PER_PROMPT new/changed lines per student message
+    (the counter is reset by the UserPromptSubmit hook);
+  * no forbidden tactics/commands in new Lean code (plain `grind`, `exact?`, `axiom`, ...);
+  * no edits to the starter infrastructure (Axioms.lean, lakefile, .clinerules, ...);
+  * shell commands limited to a small allowlist (`lake build`, `lake env lean F.lean`, read-only tools);
+  * no web access, browser, or MCP tools.
+
+Unrecognized tools are blocked; to allow a new tool, add it to READ_ONLY_TOOLS.
+If anything goes wrong inside this script, it blocks (fails closed).
+"""
+
+import json
+import os
+import re
+import shlex
+import sys
+import tempfile
+from collections import Counter
+
+MAX_NEW_LINES_PER_PROMPT = 25
+
+# Paths (relative to the workspace root) that the assistant may never edit.
+# Entries ending in "/" protect a whole directory.
+PROTECTED_PATHS = [
+    "Axioms.lean",
+    "lakefile.toml",
+    "lean-toolchain",
+    "lake-manifest.json",
+    ".clinerules/",
+    ".devcontainer/",
+    ".vscode/",
+    ".git/",
+    ".github/",
+]
+
+# Tools that cannot modify anything.  Both current (SDK) and older Cline tool names.
+READ_ONLY_TOOLS = {
+    # current Cline (SDK) tools
+    "read_files", "search_codebase", "ask_question", "submit_and_exit", "skills",
+    # older Cline tools
+    "read_file", "list_files", "search_files", "list_code_definition_names",
+    "ask_followup_question", "attempt_completion", "plan_mode_respond",
+    "act_mode_respond", "focus_chain", "condense", "summarize_task", "new_task",
+    "use_skill",
+}
+EDIT_TOOLS = {"editor", "apply_patch", "write_to_file", "replace_in_file", "new_rule"}
+COMMAND_TOOLS = {"run_commands", "execute_command"}
+NETWORK_TOOLS = {
+    "fetch_web_content", "web_fetch", "web_search", "browser_action",
+    "use_mcp_tool", "access_mcp_resource", "load_mcp_documentation",
+}
+
+FORBIDDEN_LEAN = [
+    (r"\bgrind\b(?!\s+only\b)", "`grind` without `only`"),
+    (r"\b(?:exact|apply|rw|simp|simp_all|try|grind|aesop|hint)\?", "search tactics such as `exact?`/`apply?`/`try?`"),
+    (r"\bsimp\b(?!\s+only\b)(?!\?)", "`simp` without `only`"),
+    (r"\bsimpa\b(?!\s+only\b)", "`simpa` without `only`"),
+    (r"\bdsimp\b(?!\s+only\b)", "`dsimp` without `only`"),
+    (r"\bsimp_all\b", "`simp_all`"),
+    (r"\baxiom\b", "new `axiom`s"),
+    (r"\bopaque\b", "`opaque`"),
+    (r"\bunsafe\b", "`unsafe`"),
+    (r"\bimplemented_by\b|@\[\s*extern\b", "`implemented_by`/`extern`"),
+    (r"\badmit\b", "`admit`"),
+    (r"\bnative_decide\b", "`native_decide`"),
+    (r"^\s*import\b", "new `import`s"),
+    (r"#eval\b|\brun_cmd\b|\brun_tac\b|\brun_elab\b", "running code (`#eval`, `run_cmd`, ...)"),
+]
+
+ALLOWED_COMMANDS_DESC = (
+    "`lake build [Target]`, `lake env lean File.lean`, `lean --version`, `cd`, "
+    "`ls`, `cat`, `head`, `tail`, `wc`, `grep`, `pwd`, `git status/diff/log/show` "
+    "(optionally joined with `&&` or `|`, and `2>&1`; no redirection into files)"
+)
+
+
+class Blocked(Exception):
+    pass
+
+
+def respond(cancel, message=""):
+    out = {"cancel": cancel}
+    if cancel:
+        out["errorMessage"] = "[Course guard-rail] " + message
+    print(json.dumps(out))
+    sys.exit(0)
+
+
+def state_file(task_id):
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id or "unknown")
+    d = os.path.join(tempfile.gettempdir(), "cline-junior-hooks")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, safe + ".json")
+
+
+def load_used(task_id):
+    try:
+        with open(state_file(task_id)) as f:
+            return int(json.load(f).get("lines", 0))
+    except (OSError, ValueError):
+        return 0
+
+
+def save_used(task_id, n):
+    with open(state_file(task_id), "w") as f:
+        json.dump({"lines": n}, f)
+
+
+def workspace_root(data):
+    roots = data.get("workspaceRoots") or []
+    return os.path.realpath(roots[0] if roots else os.getcwd())
+
+
+def rel_path(root, path):
+    if not path:
+        raise Blocked("could not determine which file this edit targets.")
+    full = os.path.realpath(path if os.path.isabs(path) else os.path.join(root, path))
+    rel = os.path.relpath(full, root)
+    if rel == ".." or rel.startswith(".." + os.sep):
+        raise Blocked(f"editing files outside the project (`{path}`) is not allowed.")
+    return rel.replace(os.sep, "/")
+
+
+def check_protected(rel):
+    for p in PROTECTED_PATHS:
+        if rel == p.rstrip("/") or (p.endswith("/") and rel.startswith(p)):
+            raise Blocked(
+                f"`{rel}` is part of the course setup and may not be modified by the assistant."
+            )
+
+
+def nonblank(lines):
+    return [l.strip() for l in lines if l.strip()]
+
+
+def added_lines(old_text, new_text):
+    """Lines of new_text that are not matched by a line of old_text (as a multiset)."""
+    new = Counter(nonblank(new_text.splitlines()))
+    old = Counter(nonblank(old_text.splitlines()))
+    return list((new - old).elements())
+
+
+def read_file(root, rel):
+    try:
+        with open(os.path.join(root, rel), encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def parse_apply_patch(text):
+    """Return {path: (removed_text, added_text)} for a `*** Begin Patch` payload."""
+    files = {}
+    current = None
+    for line in text.splitlines():
+        m = re.match(r"\*\*\* (Add|Update|Delete) File:\s*(.+)", line)
+        if m:
+            current = m.group(2).strip()
+            files.setdefault(current, ([], []))
+            continue
+        m = re.match(r"\*\*\* Move to:\s*(.+)", line)
+        if m:
+            current = m.group(1).strip()
+            files.setdefault(current, ([], []))
+            continue
+        if line.startswith("***") or current is None:
+            continue
+        if line.startswith("+"):
+            files[current][1].append(line[1:])
+        elif line.startswith("-"):
+            files[current][0].append(line[1:])
+    return {p: ("\n".join(r), "\n".join(a)) for p, (r, a) in files.items()}
+
+
+def parse_replace_in_file(diff):
+    """Return (search_text, replace_text) for Cline's SEARCH/REPLACE diff blocks."""
+    search, replace, mode = [], [], None
+    for line in diff.splitlines():
+        s = line.strip()
+        if re.fullmatch(r"[-<]{3,} ?SEARCH>?", s):
+            mode = "search"
+        elif re.fullmatch(r"={3,}", s) and mode == "search":
+            mode = "replace"
+        elif re.fullmatch(r"[+>]{3,} ?REPLACE<?", s):
+            mode = None
+        elif mode == "search":
+            search.append(line)
+        elif mode == "replace":
+            replace.append(line)
+    return "\n".join(search), "\n".join(replace)
+
+
+def edits_for(tool, params, root):
+    """Return a list of (rel_path, old_text, new_text) for an edit tool call."""
+    if tool == "editor":
+        rel = rel_path(root, params.get("path"))
+        old = params.get("old_text") or ""
+        new = params.get("new_text") or ""
+        if not old and not params.get("insert_line"):
+            old = read_file(root, rel)  # creating/overwriting a file
+        return [(rel, old, new)]
+    if tool == "apply_patch":
+        payload = params.get("input") or params.get("patch") or ""
+        if not payload:
+            raise Blocked("could not read the contents of this patch.")
+        return [(rel_path(root, p), old, new) for p, (old, new) in parse_apply_patch(payload).items()]
+    if tool == "write_to_file":
+        rel = rel_path(root, params.get("path"))
+        return [(rel, read_file(root, rel), params.get("content") or "")]
+    if tool == "replace_in_file":
+        rel = rel_path(root, params.get("path"))
+        old, new = parse_replace_in_file(params.get("diff") or "")
+        return [(rel, old, new)]
+    if tool == "new_rule":
+        raise Blocked("the assistant may not create or change rule files.")
+    raise Blocked(f"unrecognized edit tool `{tool}`.")
+
+
+def check_edit(tool, params, data):
+    root = workspace_root(data)
+    edits = edits_for(tool, params, root)
+    total = 0
+    for rel, old, new in edits:
+        check_protected(rel)
+        added = added_lines(old, new)
+        total += len(added)
+        if rel.endswith(".lean"):
+            code = "\n".join(re.sub(r"--.*", "", l) for l in added)
+            for pattern, desc in FORBIDDEN_LEAN:
+                if re.search(pattern, code, re.MULTILINE):
+                    raise Blocked(
+                        f"this edit to `{rel}` uses {desc}, which is not allowed in this course "
+                        "(see .clinerules/junior-collaborator.md)."
+                    )
+    task_id = data.get("taskId", "")
+    used = load_used(task_id)
+    if used + total > MAX_NEW_LINES_PER_PROMPT:
+        raise Blocked(
+            f"this edit would bring the new/changed lines written since the student's last "
+            f"message to {used + total}, over the limit of {MAX_NEW_LINES_PER_PROMPT}. "
+            "The assistant must formalize one small step at a time and then wait for the student. "
+            "Student: say which single mathematical step you want formalized next."
+        )
+    save_used(task_id, used + total)
+
+
+def command_strings(tool, params):
+    if tool == "execute_command":
+        return [params.get("command") or ""]
+    for key in ("commands", "command", "cmd"):
+        if key in params:
+            raw = params[key]
+            try:
+                val = json.loads(raw)
+            except (ValueError, TypeError):
+                val = raw
+            items = val if isinstance(val, list) else [val]
+            out = []
+            for item in items:
+                if isinstance(item, dict):
+                    out.append(" ".join([item.get("command", "")] + list(item.get("args") or [])))
+                else:
+                    out.append(str(item))
+            return out
+    raise Blocked("could not read the command to be run.")
+
+
+def segment_ok(seg):
+    if not seg:
+        return False
+    cmd, args = seg[0], seg[1:]
+    if cmd == "cd":
+        return len(args) <= 1
+    if cmd == "lake":
+        if args[:1] == ["build"]:
+            return all(re.fullmatch(r"[A-Za-z0-9_.]+", a) for a in args[1:])
+        if args[:2] == ["env", "lean"] and len(args) == 3:
+            return args[2].endswith(".lean") and not args[2].startswith("-")
+        return args in (["--version"], ["--help"])
+    if cmd == "lean":
+        return args == ["--version"]
+    if cmd in ("ls", "cat", "head", "tail", "wc", "grep", "pwd"):
+        return True
+    if cmd == "git":
+        return args[:1] in (["status"], ["diff"], ["log"], ["show"])
+    return False
+
+
+def check_command(cmd):
+    s = cmd.replace("2>&1", " ")
+    if any(c in s for c in "$`<>\n\r"):
+        raise Blocked(f"command not allowed: `{cmd}`. Allowed commands: {ALLOWED_COMMANDS_DESC}.")
+    try:
+        lex = shlex.shlex(s, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        raise Blocked(f"could not parse command `{cmd}`.")
+    seg = []
+    for tok in tokens + ["&&"]:
+        if tok in ("&&", "||", ";", "|"):
+            if not segment_ok(seg):
+                raise Blocked(
+                    f"command not allowed: `{cmd}`. Allowed commands: {ALLOWED_COMMANDS_DESC}. "
+                    "Use the file-editing tool (not the shell) to change files."
+                )
+            seg = []
+        elif re.fullmatch(r"[();<>|&]+", tok):
+            raise Blocked(f"command not allowed: `{cmd}`. Allowed commands: {ALLOWED_COMMANDS_DESC}.")
+        else:
+            seg.append(tok)
+
+
+def main():
+    data = json.loads(sys.stdin.read() or "{}")
+    pre = data.get("preToolUse") or {}
+    tool = pre.get("toolName") or ""
+    params = pre.get("parameters") or {}
+
+    if tool in READ_ONLY_TOOLS:
+        respond(False)
+    if tool in NETWORK_TOOLS:
+        raise Blocked(f"web, browser, and MCP tools (`{tool}`) are disabled in this course.")
+    if tool in COMMAND_TOOLS:
+        for c in command_strings(tool, params):
+            check_command(c)
+        respond(False)
+    if tool in EDIT_TOOLS:
+        check_edit(tool, params, data)
+        respond(False)
+    raise Blocked(
+        f"the tool `{tool}` is not recognized by the course guard-rail hook "
+        "(.clinerules/hooks/PreToolUse), so it is blocked. Instructor: add it to READ_ONLY_TOOLS "
+        "if it is safe."
+    )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Blocked as e:
+        respond(True, str(e))
+    except Exception as e:  # fail closed
+        respond(True, f"internal error in .clinerules/hooks/PreToolUse ({type(e).__name__}: {e}); blocked to be safe.")

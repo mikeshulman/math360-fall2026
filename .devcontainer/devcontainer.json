@@ -13,7 +13,7 @@
     "vscode": {
       "extensions": [
         "leanprover.lean4",
-        "saoudrizwan.claude-dev"
+        "saoudrizwan.claude-dev@4.1.28"
       ],
       "settings": {
         "chat.disableAIFeatures": true,
