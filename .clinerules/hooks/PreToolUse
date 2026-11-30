@@ -25,7 +25,7 @@ import sys
 import tempfile
 from collections import Counter
 
-MAX_NEW_LINES_PER_PROMPT = 25
+MAX_NEW_LINES_PER_PROMPT = 60
 
 # Paths (relative to the workspace root) that the assistant may never edit.
 # Entries ending in "/" protect a whole directory.
@@ -246,8 +246,9 @@ def check_edit(tool, params, data):
         raise Blocked(
             f"this edit would bring the new/changed lines written since the student's last "
             f"message to {used + total}, over the limit of {MAX_NEW_LINES_PER_PROMPT}. "
-            "The assistant must formalize one small step at a time and then wait for the student. "
-            "Student: say which single mathematical step you want formalized next."
+            "Assistant: stop here, check what you have with `lake env lean`, report your progress "
+            "and the remaining goals to the student, and wait for their response. "
+            "Student: review the work so far and reply (even \"continue\" resets the limit)."
         )
     save_used(task_id, used + total)
 
